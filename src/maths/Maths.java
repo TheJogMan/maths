@@ -1,6 +1,13 @@
 package maths;
 
+import com.sun.net.httpserver.*;
 import org.jetbrains.annotations.*;
+
+import java.io.*;
+import java.net.*;
+import java.net.http.*;
+import java.time.*;
+import java.util.*;
 
 public class Maths
 {
@@ -67,6 +74,11 @@ public class Maths
 			private interface Parser<Type extends Number>
 			{
 				Type parse(@NotNull String value);
+			}
+			
+			public String toString()
+			{
+				return name;
 			}
 		}
 	}
@@ -153,7 +165,7 @@ public class Maths
 			
 			public boolean wasSuccessful()
 			{
-				return error != null;
+				return error == null;
 			}
 			
 			public Exception getError()
@@ -652,6 +664,308 @@ public class Maths
 					}
 					else
 						throw new UnsupportedType(Multiply, a.type);
+				}
+			}
+		}
+	}
+	
+	public static class ConstantProvider
+	{
+		private static ServerConnection connection;
+		
+		public static void connectToServer(@NotNull String address)
+		{
+			if (connection != null)
+				connection.close();
+			connection = ServerConnection.create(address);
+		}
+		
+		public static NumberValue getConstantAs(@NotNull String name, @NotNull NumberValue.NumberType type) throws UnsupportedType, ValueNotFound, NotConnected
+		{
+			ConstantDefinition definition = getConstant(name);
+			if (definition.supports(type))
+				return NumberValue.Initialize(type, definition.getLatestVersion().definition);
+			else
+				throw new UnsupportedType(definition.name, type);
+		}
+		
+		private static ConstantDefinition getConstant(@NotNull String name) throws ValueNotFound, NotConnected
+		{
+			if (connection == null || !connection.isAlive())
+				throw new NotConnected();
+			
+			String data = connection.get(name);
+			if (data == null)
+				throw new ValueNotFound(name);
+			
+			ConstantParser parser = new ConstantParser();
+			parser.load(data);
+			parser.parse();
+			
+			ArrayList<String> typeList = parser.getSupportedTypes();
+			HashSet<String> typeSet = new HashSet<>(typeList);
+			ArrayList<ConstantDefinition.Version> versions = new ArrayList<>();
+			ArrayList<ArrayList<String>> versionData = parser.getVersions();
+			for (ArrayList<String> version : versionData)
+				versions.add(ConstantParser.parseVersion(version));
+			
+			return new ConstantDefinition(name, typeSet, versions);
+		}
+		
+		public static class NotConnected extends Exception
+		{
+			public NotConnected()
+			{
+				super("ConstantProvider is not connected to a server.");
+			}
+		}
+		
+		public static class ValueNotFound extends Exception
+		{
+			public final String name;
+			
+			public ValueNotFound(@NotNull String name)
+			{
+				super("A constant value named " + name + " could not be found.");
+				this.name = name;
+			}
+		}
+		
+		public static class UnsupportedType extends Exception
+		{
+			public final String constant;
+			public final NumberValue.NumberType type;
+			
+			public UnsupportedType(@NotNull String constant, @NotNull NumberValue.NumberType type)
+			{
+				super(constant + " can not be provided as a " + type);
+				this.constant = constant;
+				this.type = type;
+			}
+		}
+		
+		private record ConstantDefinition(String name, Set<String> supportedTypes, List<Version> versions)
+		{
+			private Version getLatestVersion()
+			{
+				Version latestFoundVersion = null;
+				for (Version version : versions)
+					if (latestFoundVersion == null || latestFoundVersion.publicationTime < version.publicationTime)
+						latestFoundVersion = version;
+				return latestFoundVersion;
+			}
+			
+			private boolean supports(@NotNull NumberValue.NumberType type)
+			{
+				return supportedTypes.contains(type.name);
+			}
+			
+			private record Version(long publicationTime, String author, String approvedBy, String definition)
+			{
+			}
+		}
+		
+		private static class ConstantParser
+		{
+			private String data;
+			private ArrayList<ArrayList<String>> lines;
+			
+			private void load(@NotNull String data)
+			{
+				this.data = data;
+				lines = null;
+			}
+			
+			private void parse()
+			{
+				if (data == null)
+					throw new IllegalStateException("No data has been loaded");
+				
+				StringBuilder builder = new StringBuilder();
+				ArrayList<String> line = new ArrayList<>();
+				lines = new ArrayList<>();
+				for (int index = 0; index < data.length(); index++)
+				{
+					char ch = data.charAt(index);
+					if (ch == ',' || ch == '\n')
+					{
+						line.add(builder.toString());
+						builder = new StringBuilder();
+					}
+					if (ch == '\n')
+					{
+						lines.add(line);
+						line = new ArrayList<>();
+					}
+					if (ch != ',' && ch != '\n')
+						builder.append(ch);
+				}
+				line.add(builder.toString());
+				lines.add(line);
+			}
+			
+			private ArrayList<String> getSupportedTypes()
+			{
+				if (lines == null)
+					throw new IllegalStateException("Data has not been parsed");
+				return lines.getFirst();
+			}
+			
+			private ArrayList<ArrayList<String>> getVersions()
+			{
+				if (lines == null)
+					throw new IllegalStateException("Data has not been parsed");
+				ArrayList<ArrayList<String>> versions = new ArrayList<>();
+				for (int index = 1; index < lines.size(); index++)
+					versions.add(lines.get(index));
+				return versions;
+			}
+			
+			private static ConstantDefinition.Version parseVersion(@NotNull ArrayList<String> data)
+			{
+				return new ConstantDefinition.Version(Long.parseLong(data.getFirst()), data.get(1), data.get(2), data.get(3));
+			}
+		}
+		
+		private record ServerConnection(HttpClient client, String address)
+		{
+			private static ServerConnection create(@NotNull String address)
+			{
+				return new ServerConnection(HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build(), address);
+			}
+			
+			private ServerConnection(@NotNull HttpClient client, @NotNull String address)
+			{
+				this.client = client;
+				this.address = address;
+			}
+			
+			private boolean isAlive()
+			{
+				return !client.isTerminated();
+			}
+			
+			private String get(@NotNull String request)
+			{
+				try
+				{
+					HttpResponse<String> response = client.send(HttpRequest.newBuilder().GET().uri(URI.create(address + "/" + request)).build(), HttpResponse.BodyHandlers.ofString());
+					if (response == null || response.statusCode() == 404)
+						return null;
+					return response.body();
+				}
+				catch (IOException | InterruptedException e)
+				{
+					return null;
+				}
+			}
+			
+			private void close()
+			{
+				client.close();
+			}
+		}
+		
+		public static class ServerHost
+		{
+			public static void host(@NotNull File storageDirectory, int port) throws IOException
+			{
+				HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+				server.createContext("/", new Handler(storageDirectory));
+				server.start();
+				System.out.println("Server has started");
+			}
+			
+			private record Handler(File storageDirectory) implements HttpHandler
+			{
+				private Handler(@NotNull File storageDirectory)
+				{
+					this.storageDirectory = storageDirectory;
+				}
+				
+				@Override
+				public void handle(HttpExchange exchange) throws IOException
+				{
+					try
+					{
+						String path = exchange.getRequestURI().getRawPath();
+						File resource = new File(storageDirectory.getPath() + path);
+						ContentStream content = null;
+						if (resource.exists() && resource.canRead() && resource.isFile())
+							content = new ContentStream(new BufferedInputStream(new FileInputStream(resource)), (int)resource.length());
+						if (content == null)
+						{
+							System.out.println(exchange.getRemoteAddress() + " has requested " + path + " but it does not exist.");
+							exchange.sendResponseHeaders(404, 0);
+							exchange.getResponseBody().close();
+						}
+						else
+						{
+							System.out.println(exchange.getRemoteAddress() + " has requested " + path);
+							exchange.sendResponseHeaders(200, content.size);
+							StreamThread thread = new StreamThread(content.stream, new BufferedOutputStream(exchange.getResponseBody()));
+							if (content.size > 50000000)
+								thread.start();
+							else
+								thread.run();
+						}
+					}
+					catch (Exception e)
+					{
+						e.printStackTrace();
+						throw e;
+					}
+				}
+			}
+			
+			static class StreamThread extends Thread
+			{
+				BufferedOutputStream out;
+				BufferedInputStream in;
+				
+				StreamThread(BufferedInputStream in, BufferedOutputStream out)
+				{
+					this.in = in;
+					this.out = out;
+				}
+				
+				@Override
+				public void run()
+				{
+					try
+					{
+						int data = in.read();
+						while (data != -1)
+						{
+							out.write(data);
+							data = in.read();
+						}
+					}
+					catch (IOException e)
+					{
+						throw new RuntimeException(e);
+					}
+					try
+					{
+						out.close();
+						in.close();
+					}
+					catch (IOException e)
+					{
+						throw new RuntimeException(e);
+					}
+				}
+			}
+			
+			static class ContentStream
+			{
+				BufferedInputStream stream;
+				int size;
+				
+				ContentStream(BufferedInputStream stream, int size)
+				{
+					this.stream = stream;
+					this.size = size;
 				}
 			}
 		}
